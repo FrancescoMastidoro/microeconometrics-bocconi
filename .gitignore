@@ -1,0 +1,19 @@
+# OS files
+.DS_Store
+Thumbs.db
+
+# Stata
+*.log
+*.smcl
+*.dta
+*.gph
+
+# R
+.Rhistory
+.RData
+.Rproj.user/
+
+# Output
+*.pdf
+*.png
+*.jpg

@@ -1,0 +1,364 @@
+---
+title: "Exercise 2 Assignment 3"
+output:
+  pdf_document: default
+  html_document: default
+date: "2025-05-12"
+---
+
+```{r setup, include=FALSE}
+# 0. SETUP & PACKAGES ----
+library(webshot2)
+library(haven)         
+library(tidyverse)     
+library(ggplot2)
+library(rdrobust)      
+library(rddensity)    
+library(modelsummary)  
+library(AER)           
+library(broom)         
+library(fixest)       
+library(patchwork)     
+library(kableExtra)
+library(systemfonts)
+
+#directory
+user <- Sys.info()[["user"]]
+if (user == "van") {
+  base_dir <- "/Users/van/Downloads/Pset3"
+} else if (user == "erick") {
+  base_dir <- "/home/erick/TEMP/" # Example path
+} else if (user == "francescomastidoro") {
+  base_dir <- "~/Library/Mobile Documents/com~apple~CloudDocs/Bocconi/Corsi - 1 anno/Second semester/Microeconometrics/Problem_Set_III/Ex 2"
+} else if (user == "C") {
+  base_dir <- "/FILE/PATH/Stefano/" # Example path
+} else {
+  base_dir <- "path/to/your/project/directory"
+}
+
+
+data_path <- file.path(base_dir, "fraud_pcenter_final.dta")
+output_dir <- file.path(base_dir, "output", "ex2")
+if (!dir.exists(output_dir)) {
+  dir.create(output_dir, recursive = TRUE)
+}
+
+knitr::opts_knit$set(root.dir = base_dir)
+
+# options
+options(scipen = 999) # Disable scientific notation for small numbers
+```
+
+```{r Load Dataset & Create Necessary Variables}
+df <- read_dta(data_path) %>%
+  mutate(
+    X   = if_else(cov==1,  `_dist`, -`_dist`),   
+    T   = cov,                         
+    Y1  = total_ecc/totalv_pc,         
+    Y2  = vote_comb,                    
+    Y3  = vote_comb_ind             
+  ) %>%
+  filter(abs(X) <= 20)              
+
+# We  check for the existence of segment50 for clustering
+if (!"segment50" %in% names(df)) {
+  warning("Variable 'segment50' not found for clustering. Clustering will be disabled or requires adjustment.")
+  # As a fallback or if segment50 isn't appropriate, consider clustering by a different unit
+  # For this exercise, we assume segment50 exists
+  # If not available, it might be needed to cluster by district or create spatial clusters.
+}
+```
+
+*(a) Plot, RD estimate, sharp vs fuzzy, identifying assumptions*
+```{r  a.1 Plot the treatment variable used at Gonzalez (2021) as a function of this new running variable.}
+
+plot_rd <- function(y_var, p_order, fname_prefix, plot_data, y_label) {
+
+  ggplot(plot_data, aes(x = X, y = !!sym(y_var))) +
+    
+    stat_summary_bin(fun = mean, bins = 40, color = "darkblue", size = 0.5) +
+    
+    geom_smooth(data = filter(plot_data, X < 0),
+                method = "lm", formula = y ~ poly(x, p_order), se = FALSE, color = "red") +
+ 
+    geom_smooth(data = filter(plot_data, X >= 0),
+                method = "lm", formula = y ~ poly(x, p_order), se = FALSE, color = "darkgreen") +
+
+    geom_vline(xintercept = 0, linetype = "dashed", color = "gray") +
+    labs(x = "Distance to coverage boundary (km)", y = y_label,
+         title = paste0("RD plot: ", y_label, " vs Distance (p=", p_order, ")")) +
+    theme_minimal() -> gg
+  
+  ggsave(file.path(output_dir, paste0("pset_3_exercise_2_question_a_graph_treatment_vs_running_poly", p_order, ".pdf")), gg, width = 6, height = 4)  
+
+  return(gg) 
+}
+
+# Plots for Treatment variable (T) vs Running variable (X)
+plot_rd("T", 1, "treatment_vs_running", df, "Cell Phone Coverage (T)")
+plot_rd("T", 4, "treatment_vs_running", df, "Cell Phone Coverage (T)")
+
+#rdplot from rdrobust package for a standard plot
+rdplot(y = df$T, x = df$X, c = 0,
+       title = "RDplot: Cell Phone Coverage ~ Distance (rdrobust default)",
+       x.label = "Distance to coverage boundary (km)",
+       y.label = "Cell Phone Coverage (T)")
+ggsave(file.path(output_dir, "pset_3_exercise_2_question_a_graph_treatment_vs_running_rdrobust_default.pdf"), width = 6, height = 4) 
+
+rdplot(y = df$T, x = df$X, c = 0, p = 1,
+       title = "RDplot: Cell Phone Coverage ~ Distance (p=1)",
+       x.label = "Distance to coverage boundary (km)",
+       y.label = "Cell Phone Coverage (T)")
+ggsave(file.path(output_dir, "pset_3_exercise_2_question_a_graph_treatment_vs_running_rdrobust_p1.pdf"), width = 6, height = 4) 
+
+```
+
+```{r a.2 Compute the RDD estimate for a regression where we model the same treatment variable as a function of the new running variable.}
+
+# We computed the RDD estimate for T as a function of X using rdrobust in sharp mode (as T is the outcome here)
+# We use the default optimal bandwidth selection (mserd) and local linear polynomial (p=1)
+rd_estimate_T <- rdrobust(y = df$T, x = df$X, c = 0)
+
+summary(rd_estimate_T)
+
+jump_at_cutoff <- rd_estimate_T$coef[1]
+se_jump <- rd_estimate_T$se[1]
+p_value_jump <- rd_estimate_T$pv[1]
+ci_lower <- rd_estimate_T$ci[1, 1]
+ci_upper <- rd_estimate_T$ci[1, 2]
+
+cat("RD Estimate (Jump at Cutoff) for Treatment (T):\n")
+cat(sprintf("Estimate: %.4f\n", jump_at_cutoff))
+cat(sprintf("Standard Error: %.4f\n", se_jump))
+cat(sprintf("P-value: %.4f\n", p_value_jump))
+cat(sprintf("95%% Confidence Interval: [%.4f, %.4f]\n", ci_lower, ci_upper))
+```
+
+
+Answer to Question (a) Sharp or Fuzzy RD? Which assumptions must hold?
+
+The current design is a fuzzy Regression Discontinuity (RDD). A sharp RDD requires the treatment to change deterministically from 0 to 1 (or vice versa) exactly at the cutoff. In this case, as shown by the plots and the RDD estimate for T on X ($$ \approx 0.113 $$), there is a clear and significant jump in the probability of having cell phone coverage at the boundary ($X=0$), but it is not a certain transition. There are still observations with T=1 below the cutoff and T=0 above it within the boundary region. This imperfect compliance or non-deterministic assignment at the cutoff defines the design as fuzzy. The measurement error in longitude, as described in the problem, contributes to this fuzziness by introducing noise into the running variable and potentially misclassifying locations relative to the true boundary.
+
+For the one-dimensional fuzzy Regression Discontinuity (RD) estimates of the effect of cell phone coverage on electoral fraud in Gonzalez (2021) to be valid and interpreted as causal effects, the following core assumptions must hold:
+
+Continuity of Potential Outcomes: The average potential outcomes (levels of fraud if a polling center were or were not to receive cell phone coverage) must be continuous functions of the running variable (distance to the coverage boundary, X) at the cutoff (X=0). This implies that, absent the change in cell phone coverage probability at the boundary, the average fraud levels would evolve smoothly across the boundary. Any discontinuity in outcomes at the cutoff should be solely attributable to the change in treatment probability.
+
+No Manipulation of the Running Variable: Polling centers (or actors influencing their location) cannot precisely sort themselves around the cutoff based on potential outcomes. There should be no systematic sorting or manipulation of the running variable (signed distance to the boundary) to generate a discontinuity in the distribution of unobservable determinants of fraud at the cutoff. A formal test for manipulation of the running variable density at the cutoff can help assess this.
+
+First Stage: There must be a significant and discontinuous jump in the probability of receiving the treatment (cell phone coverage, T) at the cutoff of the running variable (X=0). Our rdrobust(y=T, x=X) estimate confirms this condition is met, showing a statistically significant jump in coverage probability at the boundary. This discontinuity in treatment probability is the source of identification in a fuzzy RD.
+
+Monotonicity (for Fuzzy RDD): The treatment assignment must be monotonic in the running variable around the cutoff. In this context, moving from outside to inside the coverage area (increasing X across 0) must consistently increase (or at least not decrease) the probability of a polling center having cell phone coverage. This assumption is typically plausible in settings like this where crossing a coverage boundary is intended to provide coverage.
+
+
+Stable Unit Treatment Value Assumption (SUTVA): The potential outcome for any polling center should not be affected by the treatment assignment of other polling centers. This implies no spatial spillovers of the treatment or outcome across polling center boundaries, particularly around the cutoff.
+
+
+In addition to these core assumptions, the validity of the estimates in this specific context, as discussed in the Gonzalez (2021) paper faces several potential challenges that need careful consideration:
+
+Accurate Measurement of the Running Variable/Boundary: The problem statement highlights that longitude is a proxy, introducing measurement error. The validity relies on this error not systematically correlating with unobserved determinants of fraud in a way that causes discontinuity at the boundary.
+
+Selection Bias into Coverage Areas: If areas that received coverage were systematically different from areas that did not, based on characteristics correlated with fraud, this could bias the estimates. Gonzalez (2021) addresses this by examining baseline covariate balance and using an RD differences design (Section IID).
+
+Mobile Coverage Spillovers: If polling centers just outside the coverage boundary benefit from "spillover" coverage or if voters cross the boundary to report fraud, this could attenuate the estimated effect (bias towards zero). Gonzalez (2021) tests for this (Section IID).
+
+Relocation of Fraudulent Activities: Corrupt actors might strategically shift fraudulent activities to areas just outside the coverage boundary if coverage deters fraud inside. Gonzalez (2021) also investigates this possibility (Section IID).
+Lack of Data on Additional Mobile Service Providers: The coverage data used might not capture coverage from all providers, potentially misclassifying some locations as uncovered. Gonzalez (2021) assesses the sensitivity of results to including data from another major provider (Section IID).
+
+Cell Tower Shutdowns: If cell towers were systematically shut down in certain areas, especially around election time, this could affect actual coverage and bias estimates. Gonzalez (2021) examines the timing and location of reported shutdowns (Section IID).
+Variations in Signal Quality: Day-to-day or within-day environmental variations could cause the coverage boundary to be fuzzy in practice. While a sharp RD interpretation might treat this as ITT, the fuzzy RD approach used here is generally more appropriate given the non-deterministic treatment assignment. Gonzalez (2021) tests sensitivity to small shifts in the boundary (Section IID).
+Assessing the continuity of pre-determined covariates across the cutoff provides empirical support for the assumption of continuity of potential outcomes. We perform a density test below to check for manipulation of the running variable.
+
+```{r RD Checking for Manipulation of the Running Variable Density}
+  # density test at the cutoff (c=0)
+density_test <- rddensity(df$X, c = 0)
+
+
+summary(density_test)
+
+
+density_p_value <- density_test$test$p.value
+cat(sprintf("\nMcCrary Density Test P-value for discontinuity at cutoff: %.4f\n", density_p_value))
+```
+
+
+```{r Question (b)}
+
+```
+
+*(b) When a longitude proxy does not force a design change*
+
+Having a proxy for longitude, while latitude is measured correctly, would not necessarily require a change in the Regression Discontinuity design (relative to Gonzalez, 2021 original sharp RD framework) in a specific setting: if the cell phone coverage boundary were primarily defined by a one-dimensional line aligned with latitude, such as an east-west boundary.
+
+In this hypothetical scenario, the critical dimension determining whether a polling center is in a covered area would be its latitude relative to the east-west boundary line. Measurement error in longitude would introduce noise in the east-west position but would not affect whether a polling center falls north or south of a purely east-west boundary. If the RDD is exploiting a discontinuity along this latitude boundary, and the treatment assignment is solely determined by crossing this latitude line, then a sharp RD design based on latitude as the running variable would still be appropriate, despite the noisy longitude proxy. The measurement error in longitude would simply be irrelevant to crossing the treatment threshold defined by latitude.
+
+This contrasts with the actual setting in Gonzalez (2021) where the coverage boundary is two-dimensional and irregular. In such a case, a proxy for longitude (along with latitude) is used to calculate the distance to the closest point on the 2D boundary, creating a running variable that is affected by the measurement error, thus leading to a fuzzy design. The "Signal Strength Fuzziness" discussion in Gonzalez (2021) (Section IID) highlight how variations or imprecision in the boundary definition can lead to a fuzzy design or suggest an intent-to-treat interpretation. However, a purely one-dimensional boundary aligned with the correctly measured dimension (latitude in this hypothetical) would bypass the need for a fuzzy design stemming from the proxy.
+
+```{r (c) Replicate columns 1, 3 and 5 of Table 2 (point estimates only)}
+outcomes <- list(
+  Y3 = "Panel A: At least one station with Category C fraud", # Corresponds to Col 1
+  Y2 = "Panel B: Share of votes under Category C fraud",      # Corresponds to Col 3
+  Y1 = "Panel C: Share of votes under Category B fraud"       # Corresponds to Col 5 (assuming Y1 is Cat B)
+)
+
+regions <- list(
+  All = list(filter_cmd = TRUE, label = "All regions"), # Use full data for All regions
+  SE = list(filter_cmd = df$region2 == 1, label = "Southeast region"),
+  NW = list(filter_cmd = df$region2 == 2, label = "Northwest region")
+)
+
+results_list <- list()
+
+# loop through outcomes and regions to run rdrobust regressions
+for (outcome_var in names(outcomes)) {
+  for (region_key in names(regions)) {
+    # Filter data for the current region
+    if (isTRUE(regions[[region_key]]$filter_cmd)) {
+      df_subset <- df
+    } else {
+      df_subset <- df %>% filter(regions[[region_key]]$filter_cmd)
+    }
+
+    # subset is not empty before running rdrobust
+    if (nrow(df_subset) > 0) {
+      # Run fuzzy RD regression using rdrobust
+      # Outcome: outcome_var, Running variable: X, Cutoff: 0, Treatment: T
+      # Bandwidth selection: Mean Squared Error-optimal for RD
+      # Polynomial order: 1 (local linear), Kernel: Triangular
+      # Clustering: by segment50
+
+      # Check if segment50 exists in the subset (might be lost if all observations for a segment are filtered out)
+      if ("segment50" %in% names(df_subset)) {
+          rd_result <- rdrobust(
+            y = df_subset[[outcome_var]],
+            x = df_subset$X,
+            c = 0,
+            fuzzy = df_subset$T,
+            bwselect = 'mserd',
+            cluster = df_subset$segment50
+          )
+      } else {
+            warning(paste0("segment50 not found in subset for region ", region_key, ". Running without clustering."))
+            rd_result <- rdrobust(
+            y = df_subset[[outcome_var]],
+            x = df_subset$X,
+            c = 0,
+            fuzzy = df_subset$T,
+            bwselect = 'mserd'
+          )
+      }
+
+
+    
+      estimate <- rd_result$coef[1]
+      std_error <- rd_result$se[1] # Use the clustered standard error if clustering was applied
+      p_value <- rd_result$pv[1]
+
+      # Store results
+      results_list[[outcome_var]][[region_key]] <- list(
+        estimate = estimate,
+        std_error = std_error,
+        p_value = p_value
+      )
+    } else {
+        warning(paste0("No data for region ", region_key, " and outcome ", outcome_var))
+        results_list[[outcome_var]][[region_key]] <- list(
+        estimate = NA,
+        std_error = NA,
+        p_value = NA
+      )
+    }
+  }
+}
+
+
+table_data <- tibble(
+  Outcome = character(),
+  Region = character(),
+  Estimate = numeric(),
+  StdError = numeric(),
+  PValue = numeric()
+)
+
+for (outcome_var in names(outcomes)) {
+  for (region_key in names(regions)) {
+    results <- results_list[[outcome_var]][[region_key]]
+    table_data <- table_data %>%
+      add_row(
+        Outcome = outcomes[[outcome_var]],
+        Region = regions[[region_key]]$label,
+        Estimate = results$estimate,
+        StdError = results$std_error,
+        PValue = results$p_value
+      )
+  }
+}
+
+
+table_wide <- table_data %>%
+  pivot_wider(names_from = Region, values_from = c(Estimate, StdError, PValue))
+
+table_formatted <- table_wide %>%
+  # Reorder columns and select only the necessary ones for formatting
+  select(Outcome,
+         `Estimate_All regions`, `StdError_All regions`, `PValue_All regions`, # <--- Added backticks
+         `Estimate_Southeast region`, `StdError_Southeast region`, `PValue_Southeast region`, # <--- Added backticks
+         `Estimate_Northwest region`, `StdError_Northwest region`, `PValue_Northwest region`) %>% # <--- Added backticks
+  
+  mutate(
+    `All regions` = sprintf("%.3f\n(%.3f)%s", `Estimate_All regions`, `StdError_All regions`,
+                            if_else(`PValue_All regions` < 0.01, "***", if_else(`PValue_All regions` < 0.05, "**", if_else(`PValue_All regions` < 0.10, "*", "")))),
+    `Southeast region` = sprintf("%.3f\n(%.3f)%s", `Estimate_Southeast region`, `StdError_Southeast region`,
+                                 if_else(`PValue_Southeast region` < 0.01, "***", if_else(`PValue_Southeast region` < 0.05, "**", if_else(`PValue_Southeast region` < 0.10, "*", "")))),
+    `Northwest region` = sprintf("%.3f\n(%.3f)%s", `Estimate_Northwest region`, `StdError_Northwest region`,
+                                 if_else(`PValue_Northwest region` < 0.01, "***", if_else(`PValue_Northwest region` < 0.05, "**", if_else(`PValue_Northwest region` < 0.10, "*", ""))))
+  ) %>%
+  # Select only the Outcome and the newly formatted columns for the final table
+  select(Outcome, `All regions`, `Southeast region`, `Northwest region`)
+
+html_file_path <- file.path(output_dir, "pset_3_exercise_2_question_c_table.html")
+pdf_file_path <- file.path(output_dir, "pset_3_exercise_2_question_c_table.pdf")
+
+
+table_formatted %>%
+  kableExtra::kbl(caption = "Fuzzy RD Estimates (Optimal Bandwidth, Clustered SEs)",
+                  col.names = c("Outcome", "All regions", "Southeast region", "Northwest region"),
+                  align = 'c', # Center align columns
+                  booktabs = TRUE # Use booktabs for better lines
+  ) %>%
+  # Pipe the kable object into kableExtra functions
+  add_header_above(c(" " = 1, "RDD - Optimal Bandwidth" = 3)) %>%
+  # Add a note about significance stars using footnote
+  footnote(general = "* p < 0.10, ** p < 0.05, *** p < 0.01 (Clustered standard errors in parentheses)",
+           footnote_as_chunk = TRUE) %>%
+  save_kable(file = html_file_path, format = "pdf")
+
+webshot2::webshot(url = html_file_path, file = pdf_file_path)
+
+```
+
+The table presents the point estimates from the fuzzy regression discontinuity regressions for 3  measures of category C and category B fraud, estimated separately for all regions, the southeast region, and the northwest region. These estimates represent the LATE of obtaining cell phone coverage for polling centers located directly at the coverage boundary, identified using the discontinuous jump in cell phone coverage probability at the boundary (X=0) as an instrument for actual coverage.
+
+Interpretation of the results
+We notice negative point estimates across all three outcomes and in all 3 geographic specifications. This is consistent with the hypothesis that cell phone coverage might deter or facilitate the reporting of election fraud, thus leading to lower observed fraud levels.
+
+Panel A:at least one station with Category C fraud
+In all regions the estimated LATE is -0.227(SE = 0.242). This suggests that having cell phone coverage at the boundary is associated with a decrease of approximately 22.7 percentage points in the likelihood of a polling center reporting at least one station with category C fraud. However, this estimate is not statistically significant at conventional levels p > 0.1. The large standard error relative to the coefficient might indicate uncertainty around this estimate.
+In the southeast region, the estimated effect is larger in magnitude -0.728 (SE = 0.804). This implies an estimated reduction of 72.8 per cent in the likelihood of category C fraud in the southeast. Despite this large magnitude the estimate is also not statistically significant p > 0.10, with an even larger standard error, suggesting high variability or limited precision in this regional estimate at the boundary.
+In then northwest region the estimated effect is much smaller: -0.019 (SE = 0.090). This indicates a insignificant estimated association between cell phone coverage and Category C fraud likelihood in the northwest (p > 0.10).
+
+
+Panel B: share of votes under category C fraud
+For all regions, the estimate is -0.247 (SE 0.174), suggesting a decrease of 24.7 per cent  in the share of votes affected by Category C fraud. This estimate is not statistically significant (p > 0.10).
+In the Southeast region, the estimated reduction is again larger: -0.813 (SE = 0.692), implying an estimated 81.3 per cent decrease in the share of fraudulent votes. Similar to Panel A, this large estimated effect is not statistically significant (p > 0.10).
+In the northwest region, the estimate is close to 0 (SE = 0.040), indicating a minimal estimated effect on the share of fraudulent votes, it is not statistically significant (p > 0.10).
+
+Panel C: Share of votes under category B fraud
+For all regions, the estimate is -0.258 (SE = 0.176), suggesting a decrease of approximately 25.8 percentage points in the share of votes affected by category B fraud. This estimate is not statistically significant(p > 0.10).
+In the southeast region, the estimated reduction is -0.799 (SE = 0.696), implying an estimated 79.9 percentage point decrease. This large estimated effect is also not statistically significant (p > 0.10).
+In the Northwest region, the estimate is small: -0.023 (SE = 0.040),so estimated effect is minor and it is not statistically significant (p > 0.10).
+
+Our replication, using the signed distance to the coverage boundary with a proxy for longitude, finds that cell phone coverage is associatedwith a decrease in various measures of election fraud at the coverage boundary. The estimated magnitudes of these reductions, particularly in the Southeast region, are indeed large, suggesting a potentially strong deterrent or reporting effect if these estimates were precise and statistically significant.
+However, a key finding from this analysis is the lack of statistical significance for all estimated effects across all outcomes and regions. This indicates that, within the analytical window (+ − 20 km) and using the  fuzzy RRD methodology, the data do not provide sufficient evidence to conclude with confidence that cell phone coverage has a causal effect on election fraud distinct from zero.
+The consistent pattern of larger negative point estimates in the Southeast compared to the Northwest aligns with the regional heterogeneity discussed in Gonzalez (2021), suggesting that the potential impact of cell phone coverage on fraud might differ due to varying political landscapes, security situations, existing infrastructure or types of fraud prevalent in these regions. 
+For instance, if the Northwest already has lower fraud rates or different mechanisms for perpetrating/reporting fraud, the marginal impact of cell phone coverage might be smaller. On the other side if the Southeast is more volatile (or prone) to certain types of fraud that cell phones are particularly effective at revealing or preventing, the effect could be larger there.
+The lack of statistical significance in this specific replication might be due to several factors like the precision of the running variable construction using the longitude proxy, the inherent variability in fraud data, the sample size within the optimal bandwidths chosen by rdrobust or genuine heterogeneity in effects that makes a single LATE estimate at the boundary imprecise. While the point estimates suggest a negative relationship, they are not estimated with enough precision in this analysis to rule out the possibility of a 0 effect. Drawing strong policy conclusions about using cell phone coverage to combat election fraud based solely on these non-significant estimates would be inappropriate; further research or analysis using different specifications or data might be needed to achieve more precise estimates.
